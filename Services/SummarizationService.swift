@@ -66,76 +66,122 @@ final class SummarizationService: @unchecked Sendable {
 
     #if canImport(FoundationModels)
     @available(iOS 26.0, *)
+    @Generable
+    struct GeneratedTitle {
+        @Guide(description: "A concise, natural title for the note: 2 to 4 real words in Title Case, no punctuation. Use only words that fit the note's actual topic; never invent or blend words.")
+        var title: String
+    }
+
+    @available(iOS 26.0, *)
     private func generateTwoWordTitleWithLLM(_ text: String) async -> String? {
         let model = SystemLanguageModel.default
         guard case .available = model.availability else { return nil }
         let instructions = Instructions("""
-            You output exactly two words that capture the main topic of the following note. No punctuation, no extra words. Only the two words, title case.
+            You create a short, natural title that captures the main topic of a note.
+            Use 2 to 4 real words in Title Case. Do not use punctuation. Do not invent or
+            blend words together — only use words appropriate to the note's topic.
             """)
         let session = LanguageModelSession(instructions: instructions)
         let input = String(text.prefix(1500))
         do {
-            let response = try await session.respond(to: input)
-            let raw = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
-            let words = raw.split(separator: " ").prefix(2).map(String.init)
-            return words.joined(separator: " ").isEmpty ? nil : words.joined(separator: " ")
+            let response = try await session.respond(to: input, generating: GeneratedTitle.self)
+            return sanitizeTitle(response.content.title)
         } catch {
-            return nil
+            // Fall back to free-text if guided generation is unavailable.
+            do {
+                let response = try await session.respond(to: input)
+                return sanitizeTitle(response.content)
+            } catch {
+                return nil
+            }
         }
+    }
+
+    private func sanitizeTitle(_ raw: String) -> String? {
+        let allowed = CharacterSet.letters.union(.whitespaces).union(CharacterSet(charactersIn: "-&"))
+        let cleaned = String(raw.unicodeScalars.filter { allowed.contains($0) })
+        let words = cleaned.split(whereSeparator: { $0 == " " || $0 == "\n" }).prefix(4).map(String.init)
+        let joined = words.joined(separator: " ").trimmingCharacters(in: .whitespaces)
+        return joined.isEmpty ? nil : joined.capitalized
+    }
+
+    /// Guided-generation schema for the on-device model. Using @Generable makes the
+    /// model return a typed object directly, so we never have to scrape free text for
+    /// bullet characters or section headers (the previous, fragile approach).
+    @available(iOS 26.0, *)
+    @Generable
+    struct GeneratedNoteSummary {
+        @Guide(description: "A dense, specific 1-3 sentence summary of the note. Mention the concrete people, decisions, numbers, dates, blockers, and outcomes that actually appear. Avoid generic filler and do not restate that it is a note or recording.")
+        var summary: String
+
+        @Guide(description: "Between 2 and 5 short bullet points, each a specific fact, decision, or topic from the note. Plain text only, no leading dashes or bullet symbols.")
+        var keyHighlights: [String]
+
+        @Guide(description: "Concrete action items explicitly present in the note: tasks, follow-ups, commitments, or deadlines. Phrase each as a short imperative starting with a verb, e.g. 'Rotate the Stripe staging keys'. Leave this empty if the note contains no tasks. Never invent items that are not in the note.")
+        var actionItems: [String]
+    }
+
+    /// Task-focused instructions. Following Chain-of-Density findings, we ask for a
+    /// specific, entity-rich summary rather than a vague one.
+    private var summaryInstructionText: String {
+        """
+        You are an expert assistant that summarizes voice and written notes.
+        Read the note and produce a faithful, information-dense summary.
+        Prefer concrete details (names, decisions, numbers, dates, blockers) over vague
+        generalities. Capture every task, follow-up, or commitment as an action item.
+        Only use information present in the note; never invent facts.
+        """
     }
 
     @available(iOS 26.0, *)
     private func generateStructuredSummaryWithLLM(_ text: String) async -> StructuredSummary? {
         let model = SystemLanguageModel.default
         guard case .available = model.availability else { return nil }
-        let instructions = Instructions("""
-            You analyze a voice or written note and output exactly three sections in this format. Use only the labels below.
 
-            SUMMARY:
-            (One short paragraph, 1-3 sentences.)
-
-            KEY HIGHLIGHTS:
-            • (bullet 1)
-            • (bullet 2)
-            • (up to 5 bullets)
-
-            ACTION ITEMS:
-            • (action 1)
-            • (action 2)
-            • (up to 5 action items; start each with •)
-
-            Output nothing else. No extra text before or after these sections.
-            """)
+        let instructions = Instructions(summaryInstructionText)
         let chunks = chunkText(text, maxCharacters: llmChunkCharacterLimit)
         if chunks.count <= 1 {
             return await generateStructuredSummaryChunkWithLLM(text, instructions: instructions)
         }
 
-        var chunkOutputs: [String] = []
+        // Long note: summarize each chunk, then hierarchically merge the partial
+        // summaries into one (context-aware hierarchical merging).
+        var partials: [StructuredSummary] = []
         for chunk in chunks {
             if let partial = await generateStructuredSummaryChunkWithLLM(chunk, instructions: instructions) {
-                var block = "SUMMARY: \(partial.summary)"
-                if !partial.keyHighlights.isEmpty {
-                    block += "\nKEY HIGHLIGHTS:\n" + partial.keyHighlights.map { "• \($0)" }.joined(separator: "\n")
-                }
-                if !partial.actionItems.isEmpty {
-                    block += "\nACTION ITEMS:\n" + partial.actionItems.map { "• \($0)" }.joined(separator: "\n")
-                }
-                chunkOutputs.append(block)
+                partials.append(partial)
             }
         }
+        guard !partials.isEmpty else { return nil }
+        if partials.count == 1 { return partials[0] }
 
-        guard !chunkOutputs.isEmpty else {
-            return nil
+        var merged = ""
+        for (i, p) in partials.enumerated() {
+            merged += "SECTION \(i + 1) SUMMARY: \(p.summary)\n"
+            if !p.keyHighlights.isEmpty {
+                merged += "SECTION \(i + 1) HIGHLIGHTS:\n" + p.keyHighlights.map { "- \($0)" }.joined(separator: "\n") + "\n"
+            }
+            if !p.actionItems.isEmpty {
+                merged += "SECTION \(i + 1) ACTIONS:\n" + p.actionItems.map { "- \($0)" }.joined(separator: "\n") + "\n"
+            }
+            merged += "\n"
         }
-
         let combinedPrompt = """
-        Combine the following chunk-level summaries into one final summary for the complete note.
-        Keep all important decisions, commitments, and action items.
+        The following are summaries of consecutive sections of one long note. Combine them
+        into a single coherent summary of the whole note. Merge duplicate points, keep all
+        distinct decisions and action items, and preserve chronological order.
 
-        \(chunkOutputs.joined(separator: "\n\n---\n\n"))
+        \(merged)
         """
-        return await generateStructuredSummaryChunkWithLLM(combinedPrompt, instructions: instructions)
+        if let mergedResult = await generateStructuredSummaryChunkWithLLM(combinedPrompt, instructions: instructions) {
+            return mergedResult
+        }
+        // Merge failed: stitch the partials together deterministically.
+        return StructuredSummary(
+            summary: partials.map(\.summary).joined(separator: " "),
+            keyHighlights: Array(partials.flatMap(\.keyHighlights).prefix(5)),
+            actionItems: Array(partials.flatMap(\.actionItems).prefix(5))
+        )
     }
 
     @available(iOS 26.0, *)
@@ -145,8 +191,50 @@ final class SummarizationService: @unchecked Sendable {
     ) async -> StructuredSummary? {
         let session = LanguageModelSession(instructions: instructions)
         do {
+            let response = try await session.respond(to: text, generating: GeneratedNoteSummary.self)
+            let g = response.content
+            let summary = g.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            let highlights = g.keyHighlights.map { cleanBullet($0) }.filter { !$0.isEmpty }
+            let actions = g.actionItems.map { cleanBullet($0) }.filter { !$0.isEmpty }
+            // If guided generation returned nothing useful, treat as failure so callers fall back.
+            if summary.isEmpty && highlights.isEmpty && actions.isEmpty { return nil }
+            return StructuredSummary(
+                summary: summary,
+                keyHighlights: Array(highlights.prefix(5)),
+                actionItems: Array(actions.prefix(5))
+            )
+        } catch {
+            // Guided generation unavailable/failed: fall back to free-text + robust parsing.
+            return await generateStructuredSummaryChunkFreeText(text)
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private func generateStructuredSummaryChunkFreeText(_ text: String) async -> StructuredSummary? {
+        let instructions = Instructions("""
+            \(summaryInstructionText)
+
+            Output exactly three sections using these labels, nothing else:
+
+            SUMMARY:
+            <one short paragraph>
+
+            KEY HIGHLIGHTS:
+            - <point>
+            - <point>
+
+            ACTION ITEMS:
+            - <imperative task>
+            - <imperative task>
+            """)
+        let session = LanguageModelSession(instructions: instructions)
+        do {
             let response = try await session.respond(to: text)
-            return parseStructuredOutput(response.content)
+            let parsed = parseStructuredOutput(response.content)
+            if parsed.summary.isEmpty && parsed.keyHighlights.isEmpty && parsed.actionItems.isEmpty {
+                return nil
+            }
+            return parsed
         } catch {
             return nil
         }
@@ -160,48 +248,97 @@ final class SummarizationService: @unchecked Sendable {
         var section = ""
         for line in lines {
             let t = line.trimmingCharacters(in: .whitespaces)
-            if t.uppercased().hasPrefix("SUMMARY:") {
+            if t.isEmpty { continue }
+
+            if let rest = headerBody(t, matching: ["SUMMARY", "OVERVIEW", "TL;DR"]) {
                 section = "summary"
-                let rest = t.dropFirst("SUMMARY:".count).trimmingCharacters(in: .whitespaces)
-                if !rest.isEmpty { summary = rest }
+                if !rest.isEmpty { summary = summary.isEmpty ? rest : "\(summary) \(rest)" }
                 continue
             }
-            if t.uppercased().hasPrefix("KEY HIGHLIGHTS:") {
+            if let rest = headerBody(t, matching: ["KEY HIGHLIGHTS", "HIGHLIGHTS", "KEY POINTS", "MAIN POINTS"]) {
                 section = "highlights"
-                let rest = t.dropFirst("KEY HIGHLIGHTS:".count).trimmingCharacters(in: .whitespaces)
-                if !rest.isEmpty, rest.hasPrefix("•") { keyHighlights.append(cleanBullet(rest)) }
+                if let b = bulletBody(rest) { keyHighlights.append(b) }
                 continue
             }
-            if t.uppercased().hasPrefix("ACTION ITEMS:") {
+            if let rest = headerBody(t, matching: ["ACTION ITEMS", "ACTIONS", "TODO", "TO-DO", "NEXT STEPS", "TASKS"]) {
                 section = "items"
-                let rest = t.dropFirst("ACTION ITEMS:".count).trimmingCharacters(in: .whitespaces)
-                if !rest.isEmpty, rest.hasPrefix("•") { actionItems.append(cleanBullet(rest)) }
+                if let b = bulletBody(rest) { actionItems.append(b) }
                 continue
             }
-            if section == "summary", !t.isEmpty {
+
+            switch section {
+            case "summary":
                 summary = summary.isEmpty ? t : "\(summary) \(t)"
-            } else if section == "highlights", t.hasPrefix("•") {
-                keyHighlights.append(cleanBullet(t))
-            } else if section == "items", t.hasPrefix("•") {
-                actionItems.append(cleanBullet(t))
+            case "highlights":
+                if let b = bulletBody(t) { keyHighlights.append(b) }
+            case "items":
+                if let b = bulletBody(t) { actionItems.append(b) }
+            default:
+                break
             }
         }
         return StructuredSummary(
-            summary: summary.isEmpty ? raw.components(separatedBy: .newlines).first ?? "" : summary,
-            keyHighlights: keyHighlights.isEmpty && summary.isEmpty ? extractiveSummarize(raw).components(separatedBy: .newlines).map { cleanBullet($0) }.filter { !$0.isEmpty } : keyHighlights,
+            summary: summary.isEmpty ? (raw.components(separatedBy: .newlines).first ?? "") : summary,
+            keyHighlights: keyHighlights.isEmpty && summary.isEmpty
+                ? extractiveSummarize(raw).components(separatedBy: .newlines).map { cleanBullet($0) }.filter { !$0.isEmpty }
+                : keyHighlights,
             actionItems: actionItems
         )
     }
 
-    private func cleanBullet(_ s: String) -> String {
-        var t = s.trimmingCharacters(in: .whitespaces)
-        for prefix in ["•", "-", "*", "·"] {
-            if t.hasPrefix(prefix) {
-                t = String(t.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-                break
+    /// If `line` is one of the given section headers (tolerating markdown like
+    /// `**Key Highlights:**`, `### Summary`, leading numbers, and a trailing colon),
+    /// returns whatever text follows the header on the same line (possibly empty).
+    private func headerBody(_ line: String, matching keys: [String]) -> String? {
+        var normalized = line
+        while let first = normalized.first, "#*>-• \t".contains(first) {
+            normalized.removeFirst()
+        }
+        let upper = normalized.uppercased()
+        for key in keys {
+            if upper.hasPrefix(key) {
+                let after = upper.dropFirst(key.count).drop { $0 == " " || $0 == "*" }
+                if after.first == ":" || after.isEmpty {
+                    let idx = normalized.index(normalized.startIndex, offsetBy: key.count)
+                    var rest = String(normalized[idx...])
+                    rest = rest.trimmingCharacters(in: CharacterSet(charactersIn: " :*"))
+                    return rest
+                }
             }
         }
-        return t
+        return nil
+    }
+
+    /// Returns the cleaned content of a bullet/numbered line, or nil if the line
+    /// isn't a list item.
+    private func bulletBody(_ line: String) -> String? {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        guard !t.isEmpty else { return nil }
+        let markers = ["•", "-", "*", "·", "‣", "◦", "–", "—"]
+        if markers.contains(where: { t.hasPrefix($0) }) {
+            let cleaned = cleanBullet(t)
+            return cleaned.isEmpty ? nil : cleaned
+        }
+        // Numbered lists like "1." "1)" "(1)".
+        if let re = try? NSRegularExpression(pattern: "^\\(?\\d{1,2}[.)]\\s+"),
+           re.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)) != nil {
+            let cleaned = cleanBullet(t)
+            return cleaned.isEmpty ? nil : cleaned
+        }
+        return nil
+    }
+
+    private func cleanBullet(_ s: String) -> String {
+        var t = s.trimmingCharacters(in: .whitespaces)
+        // Strip a leading list marker (bullet symbol or number).
+        if let re = try? NSRegularExpression(pattern: "^(\\(?\\d{1,2}[.)]|[•\\-*·‣◦–—])\\s*"),
+           let m = re.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)),
+           let r = Range(m.range, in: t) {
+            t.removeSubrange(r)
+        }
+        // Strip surrounding markdown bold/italic markers.
+        t = t.trimmingCharacters(in: CharacterSet(charactersIn: " *_"))
+        return t.trimmingCharacters(in: .whitespaces)
     }
 
     @available(iOS 26.0, *)
