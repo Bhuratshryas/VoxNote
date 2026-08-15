@@ -9,6 +9,11 @@ struct StructuredSummary {
     var actionItems: [String]
 }
 
+struct NoteAnswer {
+    var text: String
+    var followUps: [String]
+}
+
 final class SummarizationService: @unchecked Sendable {
     static let shared = SummarizationService()
     private let llmChunkCharacterLimit = 3500
@@ -35,28 +40,46 @@ final class SummarizationService: @unchecked Sendable {
 
     /// Answer a question about the note using the given context (summary + transcript/content).
     func ask(question: String, context: String) async -> String {
+        await askDetailed(question: question, context: context).text
+    }
+
+    func askDetailed(question: String, context: String) async -> NoteAnswer {
         let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
         let c = context.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty, !c.isEmpty else { return "" }
+        guard !q.isEmpty, !c.isEmpty else { return NoteAnswer(text: "", followUps: []) }
 
         #if canImport(FoundationModels)
         if #available(iOS 26.0, *), let result = await askWithLLM(question: q, context: c) {
-            return result
+            let cleaned = NoteResponseCleaner.clean(result)
+            return NoteAnswer(
+                text: cleaned,
+                followUps: NoteFollowUps.suggest(question: q, answer: cleaned, note: c)
+            )
         }
         #endif
-        return "Ask is available when Apple Intelligence is enabled on this device."
+        return NoteAnswer(
+            text: "Ask is available when Apple Intelligence is enabled on this device.",
+            followUps: []
+        )
     }
 
     /// Summary paragraph, key highlights, and action items.
     func generateStructuredSummary(_ text: String) async -> StructuredSummary {
+        await generateStructuredSummary(text, budget: nil)
+    }
+
+    /// `budget` overrides adaptive test-time compute (used by the eval harness).
+    func generateStructuredSummary(_ text: String, budget: NoteDifficulty?) async -> StructuredSummary {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return StructuredSummary(summary: "", keyHighlights: [], actionItems: [])
         }
 
         #if canImport(FoundationModels)
-        if #available(iOS 26.0, *), let result = await generateStructuredSummaryWithLLM(trimmed) {
-            return result
+        if #available(iOS 26.0, *), let result = await generateStructuredSummaryWithLLM(trimmed, budget: budget) {
+            var cleaned = NoteFaithfulness.dropUngrounded(NoteResponseCleaner.cleanSummary(result), source: trimmed)
+            cleaned = mergeExtractiveActions(cleaned, source: trimmed)
+            return cleaned
         }
         #endif
         return fallbackStructuredSummary(trimmed)
@@ -121,67 +144,140 @@ final class SummarizationService: @unchecked Sendable {
         var actionItems: [String]
     }
 
-    /// Task-focused instructions. Following Chain-of-Density findings, we ask for a
-    /// specific, entity-rich summary rather than a vague one.
-    private var summaryInstructionText: String {
-        """
-        You are an expert assistant that summarizes voice and written notes.
-        Read the note and produce a faithful, information-dense summary.
-        Prefer concrete details (names, decisions, numbers, dates, blockers) over vague
-        generalities. Capture every task, follow-up, or commitment as an action item.
-        Only use information present in the note; never invent facts.
-        """
-    }
-
     @available(iOS 26.0, *)
-    private func generateStructuredSummaryWithLLM(_ text: String) async -> StructuredSummary? {
+    private func generateStructuredSummaryWithLLM(_ text: String, budget: NoteDifficulty? = nil) async -> StructuredSummary? {
         let model = SystemLanguageModel.default
         guard case .available = model.availability else { return nil }
 
-        let instructions = Instructions(summaryInstructionText)
+        let difficulty = budget ?? NoteDifficultyEstimator.estimateNote(text)
+        let instructions = Instructions(NotePersona.summarySystem)
         let chunks = chunkText(text, maxCharacters: llmChunkCharacterLimit)
+
+        let draft: StructuredSummary?
         if chunks.count <= 1 {
-            return await generateStructuredSummaryChunkWithLLM(text, instructions: instructions)
-        }
+            draft = await bestOfSummary(text, instructions: instructions, difficulty: difficulty, source: text)
+        } else {
+            // Long note: summarize each chunk, then hierarchically merge (context-aware merge).
+            var partials: [StructuredSummary] = []
+            for chunk in chunks {
+                if let partial = await generateStructuredSummaryChunkWithLLM(chunk, instructions: instructions) {
+                    partials.append(NoteFaithfulness.dropUngrounded(partial, source: chunk))
+                }
+            }
+            guard !partials.isEmpty else { return nil }
+            if partials.count == 1 {
+                draft = partials[0]
+            } else {
+                var merged = ""
+                for (i, p) in partials.enumerated() {
+                    merged += "SECTION \(i + 1) SUMMARY: \(p.summary)\n"
+                    if !p.keyHighlights.isEmpty {
+                        merged += "SECTION \(i + 1) HIGHLIGHTS:\n" + p.keyHighlights.map { "- \($0)" }.joined(separator: "\n") + "\n"
+                    }
+                    if !p.actionItems.isEmpty {
+                        merged += "SECTION \(i + 1) ACTIONS:\n" + p.actionItems.map { "- \($0)" }.joined(separator: "\n") + "\n"
+                    }
+                    merged += "\n"
+                }
+                let combinedPrompt = """
+                The following are summaries of consecutive sections of one long note. Combine them
+                into a single coherent summary of the whole note. Merge duplicate points, keep all
+                distinct decisions and action items, and preserve chronological order.
 
-        // Long note: summarize each chunk, then hierarchically merge the partial
-        // summaries into one (context-aware hierarchical merging).
-        var partials: [StructuredSummary] = []
-        for chunk in chunks {
-            if let partial = await generateStructuredSummaryChunkWithLLM(chunk, instructions: instructions) {
-                partials.append(partial)
+                \(merged)
+                """
+                draft = await generateStructuredSummaryChunkWithLLM(combinedPrompt, instructions: instructions)
+                    ?? StructuredSummary(
+                        summary: partials.map(\.summary).joined(separator: " "),
+                        keyHighlights: Array(partials.flatMap(\.keyHighlights).prefix(5)),
+                        actionItems: Array(partials.flatMap(\.actionItems).prefix(5))
+                    )
             }
         }
-        guard !partials.isEmpty else { return nil }
-        if partials.count == 1 { return partials[0] }
 
-        var merged = ""
-        for (i, p) in partials.enumerated() {
-            merged += "SECTION \(i + 1) SUMMARY: \(p.summary)\n"
-            if !p.keyHighlights.isEmpty {
-                merged += "SECTION \(i + 1) HIGHLIGHTS:\n" + p.keyHighlights.map { "- \($0)" }.joined(separator: "\n") + "\n"
+        guard var result = draft else { return nil }
+        result = NoteFaithfulness.dropUngrounded(NoteResponseCleaner.cleanSummary(result), source: text)
+
+        var rounds = 0
+        while rounds < difficulty.maxRevisionRounds {
+            let critique = NoteFaithfulness.critique(summary: result, source: text)
+            guard critique.needsRevision else { break }
+            if let revised = await reviseSummary(result, source: text, critique: critique) {
+                result = NoteFaithfulness.dropUngrounded(NoteResponseCleaner.cleanSummary(revised), source: text)
+            } else {
+                break
             }
-            if !p.actionItems.isEmpty {
-                merged += "SECTION \(i + 1) ACTIONS:\n" + p.actionItems.map { "- \($0)" }.joined(separator: "\n") + "\n"
-            }
-            merged += "\n"
+            rounds += 1
         }
-        let combinedPrompt = """
-        The following are summaries of consecutive sections of one long note. Combine them
-        into a single coherent summary of the whole note. Merge duplicate points, keep all
-        distinct decisions and action items, and preserve chronological order.
+        return result
+    }
 
-        \(merged)
+    @available(iOS 26.0, *)
+    private func bestOfSummary(
+        _ text: String,
+        instructions: Instructions,
+        difficulty: NoteDifficulty,
+        source: String
+    ) async -> StructuredSummary? {
+        let n = difficulty.sampleCount
+        var candidates: [NoteFaithfulness.ScoredCandidate] = []
+        for i in 0..<n {
+            let input = i == 0 ? text : text + "\n\n(Produce a denser, more specific draft. Keep only facts from the note.)"
+            guard let draft = await generateStructuredSummaryChunkWithLLM(input, instructions: instructions) else { continue }
+            let cleaned = NoteFaithfulness.dropUngrounded(NoteResponseCleaner.cleanSummary(draft), source: source)
+            let score = NoteFaithfulness.score(cleaned, source: source)
+            candidates.append(.init(summary: cleaned, score: score))
+            if score >= 0.85, candidates.count >= 1 { break }
+        }
+        if difficulty.allowsAdaptiveExtraSample, candidates.count >= 2 {
+            let a = candidates[0].summary.summary
+            let b = candidates[1].summary.summary
+            if !NoteFaithfulness.answersAgree(a, b) {
+                if let extra = await generateStructuredSummaryChunkWithLLM(
+                    text + "\n\n(Be decisive. Capture every named person, date, and task.)",
+                    instructions: instructions
+                ) {
+                    let cleaned = NoteFaithfulness.dropUngrounded(NoteResponseCleaner.cleanSummary(extra), source: source)
+                    candidates.append(.init(summary: cleaned, score: NoteFaithfulness.score(cleaned, source: source)))
+                }
+            }
+        }
+        return NoteFaithfulness.selectBest(candidates)
+            ?? candidates.first?.summary
+    }
+
+    @available(iOS 26.0, *)
+    private func reviseSummary(
+        _ draft: StructuredSummary,
+        source: String,
+        critique: NoteFaithfulness.Critique
+    ) async -> StructuredSummary? {
+        let prompt = """
+        Note:
+        \(String(source.prefix(8000)))
+
+        Draft:
+        SUMMARY: \(draft.summary)
+        KEY HIGHLIGHTS:
+        \(draft.keyHighlights.map { "- \($0)" }.joined(separator: "\n"))
+        ACTION ITEMS:
+        \(draft.actionItems.map { "- \($0)" }.joined(separator: "\n"))
+
+        Critique to address:
+        \(critique.revisionBlock)
         """
-        if let mergedResult = await generateStructuredSummaryChunkWithLLM(combinedPrompt, instructions: instructions) {
-            return mergedResult
+        let session = LanguageModelSession(instructions: Instructions(NotePersona.revisionSystem))
+        do {
+            let response = try await session.respond(to: prompt, generating: GeneratedNoteSummary.self)
+            let g = response.content
+            return StructuredSummary(
+                summary: g.summary.trimmingCharacters(in: .whitespacesAndNewlines),
+                keyHighlights: g.keyHighlights.map { cleanBullet($0) }.filter { !$0.isEmpty },
+                actionItems: g.actionItems.map { cleanBullet($0) }.filter { !$0.isEmpty }
+            )
+        } catch {
+            return await generateStructuredSummaryChunkFreeText(prompt)
         }
-        // Merge failed: stitch the partials together deterministically.
-        return StructuredSummary(
-            summary: partials.map(\.summary).joined(separator: " "),
-            keyHighlights: Array(partials.flatMap(\.keyHighlights).prefix(5)),
-            actionItems: Array(partials.flatMap(\.actionItems).prefix(5))
-        )
     }
 
     @available(iOS 26.0, *)
@@ -212,7 +308,7 @@ final class SummarizationService: @unchecked Sendable {
     @available(iOS 26.0, *)
     private func generateStructuredSummaryChunkFreeText(_ text: String) async -> StructuredSummary? {
         let instructions = Instructions("""
-            \(summaryInstructionText)
+            \(NotePersona.summarySystem)
 
             Output exactly three sections using these labels, nothing else:
 
@@ -345,17 +441,64 @@ final class SummarizationService: @unchecked Sendable {
     private func askWithLLM(question: String, context: String) async -> String? {
         let model = SystemLanguageModel.default
         guard case .available = model.availability else { return nil }
-        let instructions = Instructions("""
-            You answer the user's question about the following note. Use only the note content below. Be concise and helpful (1–4 sentences). If the note doesn't contain enough information, say so briefly.
-            """)
-        let session = LanguageModelSession(instructions: instructions)
-        let prompt = "Note:\n\(String(context.prefix(12000)))\n\nQuestion: \(question)"
-        do {
-            let response = try await session.respond(to: prompt)
-            return response.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        } catch {
-            return nil
+        let difficulty = NoteDifficultyEstimator.estimateQuestion(question, noteLength: context.count)
+
+        var system = NotePersona.askSystem
+        if difficulty.usesChainOfThought {
+            system += "\nThink privately about which sentences in the note answer the question, then write the answer."
         }
+        if difficulty.usesPlanThenSolve {
+            system += "\nFor multi-part questions, answer each part in order."
+        }
+
+        let n = difficulty.sampleCount
+        var drafts: [(text: String, score: Double)] = []
+        for i in 0..<n {
+            let nudge = i == 0 ? "" : "\nBe more specific and use names from the note."
+            let prompt = """
+            Note:
+            \(String(context.prefix(12000)))
+
+            Question: \(question)\(nudge)
+            """
+            let session = LanguageModelSession(instructions: Instructions(system))
+            do {
+                let response = try await session.respond(to: prompt)
+                let cleaned = NoteResponseCleaner.clean(response.content)
+                let critique = NoteFaithfulness.critiqueAnswer(question: question, answer: cleaned, source: context)
+                drafts.append((cleaned, 1.0 - critique.severity))
+            } catch {
+                continue
+            }
+        }
+        guard var best = drafts.max(by: { $0.score < $1.score })?.text else { return nil }
+
+        var rounds = 0
+        while rounds < difficulty.maxRevisionRounds {
+            let critique = NoteFaithfulness.critiqueAnswer(question: question, answer: best, source: context)
+            guard critique.needsRevision else { break }
+            let session = LanguageModelSession(instructions: Instructions(NotePersona.revisionSystem))
+            let prompt = """
+            Note:
+            \(String(context.prefix(8000)))
+
+            Question: \(question)
+
+            Draft answer:
+            \(best)
+
+            Critique to address:
+            \(critique.revisionBlock)
+            """
+            do {
+                let response = try await session.respond(to: prompt)
+                best = NoteResponseCleaner.clean(response.content)
+            } catch {
+                break
+            }
+            rounds += 1
+        }
+        return best
     }
 
     #endif
@@ -372,37 +515,27 @@ final class SummarizationService: @unchecked Sendable {
         return words.joined(separator: " ").isEmpty ? "New Note" : words.joined(separator: " ")
     }
 
-    private func fallbackStructuredSummary(_ text: String) -> StructuredSummary {
+    private func mergeExtractiveActions(_ summary: StructuredSummary, source: String) -> StructuredSummary {
+        guard summary.actionItems.isEmpty else { return summary }
+        let extracted = extractiveActionItems(source)
+        guard !extracted.isEmpty else { return summary }
+        return StructuredSummary(
+            summary: summary.summary,
+            keyHighlights: summary.keyHighlights,
+            actionItems: Array(extracted.prefix(5))
+        )
+    }
+
+    func fallbackStructuredSummary(_ text: String) -> StructuredSummary {
         let bullets = extractiveSummarize(text)
         let lines = bullets.components(separatedBy: .newlines).map { cleanBullet($0) }.filter { !$0.isEmpty }
         let summary = lines.first ?? compressSentence(text)
         return StructuredSummary(
             summary: "• \(summary)",
             keyHighlights: Array(lines.prefix(5)),
-            actionItems: []
+            actionItems: extractiveActionItems(text)
         )
     }
-
-    #if canImport(FoundationModels)
-    @available(iOS 26.0, *)
-    private func summarizeWithAppleLLM(_ text: String) async -> String? {
-        let model = SystemLanguageModel.default
-        guard case .available = model.availability else { return nil }
-        let instructions = Instructions("""
-            You summarize voice note transcripts. Output 3-5 bullet points, each starting with "• ".
-            Keep each point under 12 words. Highlight the single most important word per point in **bold**.
-            Do not copy full sentences from the transcript. Output only the bullet points, nothing else.
-            """)
-        let session = LanguageModelSession(instructions: instructions)
-        let input = String(text.prefix(4000))
-        do {
-            let response = try await session.respond(to: input)
-            return response.content
-        } catch {
-            return nil
-        }
-    }
-    #endif
 
     // MARK: - Extractive Fallback
 
@@ -423,6 +556,35 @@ final class SummarizationService: @unchecked Sendable {
         "yeah", "okay", "ok", "right", "going", "gonna", "got", "get", "don",
         "really", "actually", "basically", "just", "stuff", "thing", "things",
     ]
+
+    private func extractiveActionItems(_ text: String) -> [String] {
+        let cues = [
+            "need to", "have to", "has to", "should", "remind", "remember to", "follow up",
+            "don't forget", "dont forget", "can you", "pick up", "call the", "call ",
+            "book the", "write this", "send it", "rotate", "schedule", "come back",
+        ]
+        var items: [String] = []
+        var seen = Set<String>()
+        for sentence in splitSentences(text) {
+            let lower = sentence.lowercased()
+            guard cues.contains(where: { lower.contains($0) }) else { continue }
+            let cleaned = compressSentence(sentence)
+            let key = cleaned.lowercased()
+            guard !cleaned.isEmpty, seen.insert(key).inserted else { continue }
+            items.append(cleaned)
+            if items.count == 5 { break }
+        }
+        if items.isEmpty {
+            let words = text.split(whereSeparator: \.isWhitespace)
+            let lower = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            let imperative = ["call ", "email ", "buy ", "book ", "send ", "pick ", "text ", "pay ", "message "]
+            if words.count <= 28, imperative.contains(where: { lower.hasPrefix($0) }) || lower.contains("remember to") {
+                let cleaned = compressSentence(text)
+                if !cleaned.isEmpty { items.append(cleaned) }
+            }
+        }
+        return items
+    }
 
     private func extractiveSummarize(_ text: String) -> String {
         let sentences = splitSentences(text)

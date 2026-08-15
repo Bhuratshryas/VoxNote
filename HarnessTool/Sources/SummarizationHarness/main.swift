@@ -84,67 +84,206 @@ let samples: [Sample] = [
 
 printModelAvailability()
 
-// On-device Speech recognition requires an interactive TCC permission grant that
-// isn't available to an unsigned headless CLI. Pass --transcribe to attempt real
-// transcription (works when run interactively / signed). Otherwise we use the
-// known spoken script as the ground-truth transcript — identical to what Apple
-// Speech produces — so we can exercise the real summarization pipeline.
 var args = Array(CommandLine.arguments.dropFirst())
+let doEval = args.contains("--eval")
+args.removeAll { $0 == "--eval" }
 let doTranscribe = args.contains("--transcribe")
 args.removeAll { $0 == "--transcribe" }
 
-if doTranscribe {
-    let auth = await requestSpeechAuth()
-    log("Speech authorization: \(auth.rawValue) (3 = authorized)")
+if doEval {
+    await runThousandEval()
+} else {
+    await runVoiceSamples(doTranscribe: doTranscribe, extraFiles: args)
 }
 
-// Allow passing explicit audio files on the command line; otherwise synthesize.
-let explicitFiles = args
+func runVoiceSamples(doTranscribe: Bool, extraFiles: [String]) async {
+    if doTranscribe {
+        let auth = await requestSpeechAuth()
+        log("Speech authorization: \(auth.rawValue) (3 = authorized)")
+    }
 
-var audioURLs: [(name: String, url: URL, reference: String?)] = []
-if explicitFiles.isEmpty {
-    for s in samples {
-        do {
-            let url = try synthesizeVoice(s.script, name: s.name)
-            audioURLs.append((s.name, url, s.script))
-            log("Synthesized \(s.name): \(url.path)")
-        } catch {
-            log("Failed to synthesize \(s.name): \(error)")
+    var audioURLs: [(name: String, url: URL, reference: String?)] = []
+    if extraFiles.isEmpty {
+        for s in samples {
+            do {
+                let url = try synthesizeVoice(s.script, name: s.name)
+                audioURLs.append((s.name, url, s.script))
+                log("Synthesized \(s.name): \(url.path)")
+            } catch {
+                log("Failed to synthesize \(s.name): \(error)")
+            }
+        }
+    } else {
+        for f in extraFiles {
+            audioURLs.append((URL(fileURLWithPath: f).lastPathComponent, URL(fileURLWithPath: f), nil))
         }
     }
-} else {
-    for f in explicitFiles {
-        audioURLs.append((URL(fileURLWithPath: f).lastPathComponent, URL(fileURLWithPath: f), nil))
-    }
-}
 
-for item in audioURLs {
-    print("\n================ SAMPLE: \(item.name) ================")
-    var transcript = ""
-    if doTranscribe {
-        do {
-            transcript = try await TranscriptionService.shared.transcribe(audioURL: item.url)
-        } catch {
-            log("Transcription failed for \(item.name): \(error). Falling back to reference text if available.")
+    for item in audioURLs {
+        print("\n================ SAMPLE: \(item.name) ================")
+        var transcript = ""
+        if doTranscribe {
+            do {
+                transcript = try await TranscriptionService.shared.transcribe(audioURL: item.url)
+            } catch {
+                log("Transcription failed for \(item.name): \(error). Falling back to reference text if available.")
+                transcript = item.reference ?? ""
+            }
+        }
+        if transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             transcript = item.reference ?? ""
         }
+
+        print("\n--- TRANSCRIPT ---\n\(transcript)")
+
+        let structured = await SummarizationService.shared.generateStructuredSummary(transcript)
+        let title = await SummarizationService.shared.generateTwoWordTitle(transcript)
+
+        print("\n--- TITLE ---\n\(title)")
+        print("\n--- SUMMARY ---\n\(structured.summary)")
+        print("\n--- KEY HIGHLIGHTS ---")
+        for h in structured.keyHighlights { print("• \(h)") }
+        print("\n--- ACTION ITEMS ---")
+        if structured.actionItems.isEmpty { print("(none)") }
+        for a in structured.actionItems { print("• \(a)") }
+
+        if item.name == "standup" {
+            let asked = await SummarizationService.shared.askDetailed(
+                question: "What is blocked, and who needs to follow up?",
+                context: transcript
+            )
+            print("\n--- ASK ---\n\(asked.text)")
+            print("\n--- FOLLOW-UPS ---")
+            for f in asked.followUps { print("• \(f)") }
+        }
     }
-    if transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        transcript = item.reference ?? ""
-    }
-
-    print("\n--- TRANSCRIPT ---\n\(transcript)")
-
-    let structured = await SummarizationService.shared.generateStructuredSummary(transcript)
-    let title = await SummarizationService.shared.generateTwoWordTitle(transcript)
-
-    print("\n--- TITLE ---\n\(title)")
-    print("\n--- SUMMARY ---\n\(structured.summary)")
-    print("\n--- KEY HIGHLIGHTS ---")
-    for h in structured.keyHighlights { print("• \(h)") }
-    print("\n--- ACTION ITEMS ---")
-    if structured.actionItems.isEmpty { print("(none)") }
-    for a in structured.actionItems { print("• \(a)") }
+    print("\n[done]")
 }
 
-print("\n[done]")
+func runThousandEval() async {
+    let cases = EvalCorpus.make(count: 1000)
+    log("Eval corpus: \(cases.count) labeled voice-note transcripts")
+
+    var fallbackPass = 0
+    var fallbackFail = 0
+    var failReasons: [String: Int] = [:]
+    var byCategory: [String: (pass: Int, total: Int)] = [:]
+
+    for (i, evalCase) in cases.enumerated() {
+        let summary = SummarizationService.shared.fallbackStructuredSummary(evalCase.transcript)
+        let grounded = NoteFaithfulness.dropUngrounded(
+            NoteResponseCleaner.cleanSummary(summary),
+            source: evalCase.transcript
+        )
+        let result = EvalScoring.score(grounded, case: evalCase)
+        var cat = byCategory[evalCase.category] ?? (0, 0)
+        cat.total += 1
+        if result.pass {
+            fallbackPass += 1
+            cat.pass += 1
+        } else {
+            fallbackFail += 1
+            for r in result.reasons {
+                let key = r.split(separator: ":").first.map(String.init) ?? r
+                failReasons[key, default: 0] += 1
+            }
+        }
+        byCategory[evalCase.category] = cat
+        if i % 200 == 199 { log("fallback \(i + 1)/1000") }
+    }
+
+    print("\n===== 1000-SAMPLE FALLBACK + FAITHFULNESS =====")
+    print("pass \(fallbackPass)/1000  fail \(fallbackFail)/1000  rate \(String(format: "%.1f", Double(fallbackPass) / 10.0))%")
+    print("by category:")
+    for key in byCategory.keys.sorted() {
+        let v = byCategory[key]!
+        print("  \(key): \(v.pass)/\(v.total)")
+    }
+    if !failReasons.isEmpty {
+        print("top fail reasons:")
+        for (k, v) in failReasons.sorted(by: { $0.value > $1.value }).prefix(12) {
+            print("  \(v)× \(k)")
+        }
+    }
+
+    // Stratified on-device LLM: 16 per category (8 categories × 16 = 128), plus
+    // a 1000-run single-pass LLM sweep with a 12-minute budget.
+    let categories = Array(Set(cases.map(\.category))).sorted()
+    var llmCases: [EvalCase] = []
+    for cat in categories {
+        llmCases.append(contentsOf: cases.filter { $0.category == cat }.prefix(16))
+    }
+
+    print("\n===== ON-DEVICE LLM (stratified \(llmCases.count)) =====")
+    var llmPass = 0
+    var llmFail = 0
+    var llmReasons: [String: Int] = [:]
+    var llmCat: [String: (pass: Int, total: Int)] = [:]
+    for (i, evalCase) in llmCases.enumerated() {
+        let summary = await SummarizationService.shared.generateStructuredSummary(evalCase.transcript, budget: .easy)
+        let result = EvalScoring.score(summary, case: evalCase)
+        var cat = llmCat[evalCase.category] ?? (0, 0)
+        cat.total += 1
+        if result.pass {
+            llmPass += 1
+            cat.pass += 1
+        } else {
+            llmFail += 1
+            for r in result.reasons {
+                let key = r.split(separator: ":").first.map(String.init) ?? r
+                llmReasons[key, default: 0] += 1
+            }
+            if llmFail <= 8 {
+                print("FAIL \(evalCase.category)#\(evalCase.id): \(result.reasons.joined(separator: " | "))")
+                print("  actions=\(summary.actionItems)")
+            }
+        }
+        llmCat[evalCase.category] = cat
+        if i % 16 == 15 { log("llm \(i + 1)/\(llmCases.count)") }
+    }
+    print("pass \(llmPass)/\(llmCases.count)  fail \(llmFail)/\(llmCases.count)")
+    for key in llmCat.keys.sorted() {
+        let v = llmCat[key]!
+        print("  \(key): \(v.pass)/\(v.total)")
+    }
+    if !llmReasons.isEmpty {
+        print("llm fail reasons:")
+        for (k, v) in llmReasons.sorted(by: { $0.value > $1.value }) {
+            print("  \(v)× \(k)")
+        }
+    }
+
+    print("\n===== 1000-SAMPLE SINGLE-PASS LLM SWEEP =====")
+    let start = Date()
+    let budgetSeconds: TimeInterval = 11 * 60
+    var sweepPass = 0
+    var sweepDone = 0
+    var sweepFail = 0
+    var sweepReasons: [String: Int] = [:]
+    for evalCase in cases {
+        if Date().timeIntervalSince(start) > budgetSeconds {
+            log("sweep stopped at \(sweepDone) after time budget")
+            break
+        }
+        let summary = await SummarizationService.shared.generateStructuredSummary(evalCase.transcript, budget: .easy)
+        let result = EvalScoring.score(summary, case: evalCase)
+        sweepDone += 1
+        if result.pass { sweepPass += 1 } else {
+            sweepFail += 1
+            for r in result.reasons {
+                let key = r.split(separator: ":").first.map(String.init) ?? r
+                sweepReasons[key, default: 0] += 1
+            }
+        }
+        if sweepDone % 50 == 0 {
+            let rate = Double(sweepDone) / Date().timeIntervalSince(start)
+            log("sweep \(sweepDone)/1000  pass \(sweepPass)  \(String(format: "%.2f", rate))/s")
+        }
+    }
+    print("completed \(sweepDone)/1000 in \(Int(Date().timeIntervalSince(start)))s")
+    print("pass \(sweepPass)/\(sweepDone)  fail \(sweepFail)/\(sweepDone)")
+    for (k, v) in sweepReasons.sorted(by: { $0.value > $1.value }).prefix(12) {
+        print("  \(v)× \(k)")
+    }
+    print("\n[eval done]")
+}

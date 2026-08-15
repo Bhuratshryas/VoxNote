@@ -11,6 +11,11 @@
 		1A2F73118D8E8AE24CD51F8C /* TranscriptionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C66A58592478B4F71FC57A05 /* TranscriptionService.swift */; };
 		26E62ECCE5E989FDD6B218C3 /* FlowPadApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33CC2D926B96F20414369CAF /* FlowPadApp.swift */; };
 		272E7073B9EF4292644A7695 /* SummarizationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 821AF14F9529C4F915F93DC8 /* SummarizationService.swift */; };
+		A1B100000000000000000002 /* NotePersona.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B100000000000000000001 /* NotePersona.swift */; };
+		A1B100000000000000000004 /* NoteDifficulty.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B100000000000000000003 /* NoteDifficulty.swift */; };
+		A1B100000000000000000006 /* NoteResponseCleaner.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B100000000000000000005 /* NoteResponseCleaner.swift */; };
+		A1B100000000000000000008 /* NoteFaithfulness.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B100000000000000000007 /* NoteFaithfulness.swift */; };
+		A1B10000000000000000000A /* NoteFollowUps.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B100000000000000000009 /* NoteFollowUps.swift */; };
 		35B0809FA5C4BA1367B36BF8 /* WaveformView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A7D4680735516B8D845E0B6 /* WaveformView.swift */; };
 		3760D355EED4DF95FEB0B122 /* NotesListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD4BBBD306CCB5598E9DA19E /* NotesListView.swift */; };
 		42B5C1356B00F3A10C5BDFF3 /* RecordingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7A5D92C40DBDD4B8E4CCDDC /* RecordingView.swift */; };
@@ -33,6 +38,11 @@
 		4CC756F12C9A0E0A619D5081 /* VoiceNote.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceNote.swift; sourceTree = "<group>"; };
 		5BDAC3F62372DF63D0FCB050 /* NoteDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoteDetailView.swift; sourceTree = "<group>"; };
 		821AF14F9529C4F915F93DC8 /* SummarizationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SummarizationService.swift; sourceTree = "<group>"; };
+		A1B100000000000000000001 /* NotePersona.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotePersona.swift; sourceTree = "<group>"; };
+		A1B100000000000000000003 /* NoteDifficulty.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoteDifficulty.swift; sourceTree = "<group>"; };
+		A1B100000000000000000005 /* NoteResponseCleaner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoteResponseCleaner.swift; sourceTree = "<group>"; };
+		A1B100000000000000000007 /* NoteFaithfulness.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoteFaithfulness.swift; sourceTree = "<group>"; };
+		A1B100000000000000000009 /* NoteFollowUps.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoteFollowUps.swift; sourceTree = "<group>"; };
 		A55ET5C4T5C4T5L06000002 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		APPTH3M3SW1FT0000000002 /* AppTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppTheme.swift; sourceTree = "<group>"; };
 		BD4BBBD306CCB5598E9DA19E /* NotesListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotesListView.swift; sourceTree = "<group>"; };
@@ -57,11 +67,24 @@
 		411DC572D1BEA4738088AC59 /* Services */ = {
 			isa = PBXGroup;
 			children = (
+				A1B10000000000000000000B /* Intelligence */,
 				218582E829862287C687F845 /* AudioService.swift */,
 				821AF14F9529C4F915F93DC8 /* SummarizationService.swift */,
 				C66A58592478B4F71FC57A05 /* TranscriptionService.swift */,
 			);
 			path = Services;
+			sourceTree = "<group>";
+		};
+		A1B10000000000000000000B /* Intelligence */ = {
+			isa = PBXGroup;
+			children = (
+				A1B100000000000000000003 /* NoteDifficulty.swift */,
+				A1B100000000000000000007 /* NoteFaithfulness.swift */,
+				A1B100000000000000000009 /* NoteFollowUps.swift */,
+				A1B100000000000000000001 /* NotePersona.swift */,
+				A1B100000000000000000005 /* NoteResponseCleaner.swift */,
+			);
+			path = Intelligence;
 			sourceTree = "<group>";
 		};
 		60743A2867D486258A420389 /* Models */ = {
@@ -202,6 +225,11 @@
 				3760D355EED4DF95FEB0B122 /* NotesListView.swift in Sources */,
 				42B5C1356B00F3A10C5BDFF3 /* RecordingView.swift in Sources */,
 				272E7073B9EF4292644A7695 /* SummarizationService.swift in Sources */,
+				A1B100000000000000000002 /* NotePersona.swift in Sources */,
+				A1B100000000000000000004 /* NoteDifficulty.swift in Sources */,
+				A1B100000000000000000006 /* NoteResponseCleaner.swift in Sources */,
+				A1B100000000000000000008 /* NoteFaithfulness.swift in Sources */,
+				A1B10000000000000000000A /* NoteFollowUps.swift in Sources */,
 				1A2F73118D8E8AE24CD51F8C /* TranscriptionService.swift in Sources */,
 				N7CH4T3NTR70000000000001 /* NoteChatEntry.swift in Sources */,
 				C1371151EC46C7D822124C43 /* VoiceNote.swift in Sources */,
@@ -250,7 +278,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 1;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -270,7 +298,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 4.0;
+				MARKETING_VERSION = 4.2;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -319,7 +347,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 1;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -333,7 +361,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 4.0;
+				MARKETING_VERSION = 4.2;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				OTHER_SWIFT_FLAGS = "-enable-upcoming-feature NonescapableTypes -enable-experimental-feature NonescapableTypes";
@@ -354,7 +382,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = S48C9F3F58;
 				INFOPLIST_FILE = Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "Flow Pad";
@@ -363,7 +391,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 4.0;
+				MARKETING_VERSION = 4.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.voxnote.app;
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				SDKROOT = iphoneos;
@@ -378,7 +406,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = S48C9F3F58;
 				INFOPLIST_FILE = Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "Flow Pad";
@@ -387,7 +415,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 4.0;
+				MARKETING_VERSION = 4.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.voxnote.app;
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				SDKROOT = iphoneos;

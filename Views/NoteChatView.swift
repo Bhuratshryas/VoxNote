@@ -36,6 +36,7 @@ struct NoteChatView: View {
     let context: String
     @State private var inputText = ""
     @State private var isWaiting = false
+    @State private var followUps: [String] = []
     @FocusState private var inputFocused: Bool
 
     private var messages: [NoteChatEntry] { note.sortedChatEntries }
@@ -44,7 +45,7 @@ struct NoteChatView: View {
         NavigationStack {
             ZStack(alignment: .bottom) {
                 messagesScroll
-                    .padding(.bottom, inputBarHeight + keyboard.height)
+                    .padding(.bottom, currentInputBarHeight + keyboard.height)
 
                 inputBar
                     .padding(.bottom, keyboard.height)
@@ -67,6 +68,9 @@ struct NoteChatView: View {
     }
 
     private let inputBarHeight: CGFloat = 72
+    private var currentInputBarHeight: CGFloat {
+        followUps.isEmpty || isWaiting ? inputBarHeight : inputBarHeight + 44
+    }
 
     private var messagesScroll: some View {
         ScrollViewReader { proxy in
@@ -196,6 +200,35 @@ struct NoteChatView: View {
 
     private var inputBar: some View {
         VStack(spacing: 0) {
+            if !followUps.isEmpty && !isWaiting {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(followUps, id: \.self) { tip in
+                            Button {
+                                inputText = tip
+                                sendMessage()
+                            } label: {
+                                Text(tip)
+                                    .font(.subheadline.weight(.medium))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill(AppTheme.surfaceBase)
+                                            .overlay(
+                                                Capsule(style: .continuous)
+                                                    .strokeBorder(AppTheme.borderSubtle, lineWidth: 1)
+                                            )
+                                    )
+                                    .foregroundStyle(AppTheme.textPrimary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, AppTheme.spacingM)
+                    .padding(.vertical, 8)
+                }
+            }
             Rectangle()
                 .fill(AppTheme.border)
                 .frame(height: 1)
@@ -228,7 +261,7 @@ struct NoteChatView: View {
             .padding(.horizontal, AppTheme.spacingM)
             .padding(.vertical, 12)
         }
-        .frame(height: inputBarHeight)
+        .frame(height: currentInputBarHeight)
         .background(AppTheme.surfaceRaised)
     }
 
@@ -240,20 +273,22 @@ struct NoteChatView: View {
         let text = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         inputText = ""
+        followUps = []
         let userEntry = NoteChatEntry(note: note, isUser: true, text: text)
         modelContext.insert(userEntry)
         try? modelContext.save()
         isWaiting = true
         inputFocused = false
         Task {
-            let answer = await SummarizationService.shared.ask(question: text, context: context)
+            let result = await SummarizationService.shared.askDetailed(question: text, context: context)
             await MainActor.run {
-                let replyText = answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let replyText = result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? "No response was returned."
-                    : answer
+                    : result.text
                 let reply = NoteChatEntry(note: note, isUser: false, text: replyText)
                 modelContext.insert(reply)
                 try? modelContext.save()
+                followUps = result.followUps
                 isWaiting = false
                 inputFocused = false
             }
